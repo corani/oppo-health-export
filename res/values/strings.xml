@@ -1,0 +1,3 @@
+<resources>
+    <string name="accessibility_description">Collects your selected dates from OPPO Health by reading its screens and navigating them. Screenshots are processed on this phone to read sleep scores. No network access. Collection runs only when you start it, and you can stop at any time.</string>
+</resources>
