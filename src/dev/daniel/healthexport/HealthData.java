@@ -8,11 +8,6 @@ import java.util.regex.*;
 
 /** Parsing is independent of Android so date, unit and nap handling can be tested. */
 public final class HealthData {
-    public static final List<String> FIELDS = Collections.unmodifiableList(Arrays.asList(
-        "steps-count", "steps-km", "active-cals", "climbed-floors", "sleep-score",
-        "sleep-duration", "sleep-deep", "sleep-light", "sleep-rem", "sleep-start",
-        "sleep-awake", "sleep-heartrate", "resting-heartrate", "walking-heartrate",
-        "spo2-min", "spo2-max", "wrist-temp"));
     public static String clean(String s) {
         return s == null ? "" : s.replace(' ', ' ').replaceAll("[\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069]", "").trim();
     }
@@ -42,46 +37,85 @@ public final class HealthData {
     }
     public static boolean matchesDay(String label, LocalDate day) {
         String expected = day.getMonth().getDisplayName(java.time.format.TextStyle.SHORT, Locale.ENGLISH) + " " + day.getDayOfMonth();
-        return clean(label).replaceAll("\\s+", " ").matches(Pattern.quote(expected) + "(?:[^0-9].*)?");
+        return clean(label).replaceAll("\\s+", " ").matches(Pattern.quote(expected.substring(0, 4)) + (day.getDayOfMonth() < 10 ? "0?" : "") + day.getDayOfMonth() + "(?:[^0-9].*)?");
+    }
+    public static final List<String> DAILY_FIELDS = Collections.unmodifiableList(Arrays.asList(
+        "steps-count", "steps-km", "active-cals", "climbed-floors", "sleep-score",
+        "sleep-heartrate", "resting-heartrate", "walking-heartrate", "spo2-min", "spo2-max", "wrist-temp"));
+    public static final List<String> SESSION_FIELDS = Collections.unmodifiableList(Arrays.asList(
+        "sleep-duration", "sleep-deep", "sleep-deep-minutes", "sleep-light", "sleep-light-minutes",
+        "sleep-rem", "sleep-rem-minutes", "sleep-awake"));
+    public static boolean unavailable(String text) {
+        return clean(text).matches("(?i)(?:No data|[-–—]{1,2})(?:\\s*(?:bpm|%|°?C|℃|km|kcal|steps|floors|min))?");
+    }
+    public static List<String> absent(List<String> expected, Map<String,String> values) {
+        List<String> out = new ArrayList<>(expected); out.removeAll(values.keySet()); return out;
+    }
+    public static List<String> unavailableFields(Map<String,String> values) {
+        List<String> out = new ArrayList<>(); values.forEach((key,value) -> { if (value.equals("-")) out.add(key); }); return out;
     }
     public static final class Day {
         public final LocalDate date;
         public final Map<String,String> fields = new LinkedHashMap<>();
         public final List<String> errors = new ArrayList<>();
-        private final Map<String,Session> sessions = new LinkedHashMap<>();
+        public final Map<String,Session> sessions = new LinkedHashMap<>();
+        public final Map<String,String> sleepOverview = new LinkedHashMap<>();
+        public boolean sessionsRead;
         private Session current;
         public Day(LocalDate date) { this.date = date; }
         public void put(String key, String value) { if (value != null && !value.isEmpty()) fields.put(key, value); }
+        public void observe(String key, String text, String value) { put(key, unavailable(text) ? "-" : value); }
         public void session(String label) {
             String text = clean(label);
-            Matcher m = Pattern.compile("(?:Sleep|Session \\d+) \\((\\d{2}:\\d{2})[–-](\\d{2}:\\d{2})\\):(.+)").matcher(text);
-            if (!m.find()) { current = null; return; }
+            Matcher m = Pattern.compile("(?:Sleep|Nap|Session \\d+) \\((\\d{2}:\\d{2})[–-](\\d{2}:\\d{2})\\):(.+)").matcher(text);
+            if (!m.find()) {
+                current = null;
+                String error = "Unrecognized sleep session: " + text;
+                if (!errors.contains(error)) errors.add(error);
+                return;
+            }
             String key = m.group(1) + "-" + m.group(2);
-            current = sessions.computeIfAbsent(key, k -> new Session(m.group(1), minutes(m.group(3))));
+            current = sessions.computeIfAbsent(key, k -> new Session(text, m.group(1), m.group(2)));
+            if (text.startsWith("Nap ")) current.nap = true;
+            int duration = minutes(m.group(3));
+            if (duration >= 0) current.values.put("sleep-duration", String.valueOf(duration));
+            else if (unavailable(m.group(3))) current.values.put("sleep-duration", "-");
         }
         public void sleepValue(String id, String text) {
             if (current == null) return;
-            if (id.equals("tv_nap_sleep_time_value")) current.nap = true;
-            if (id.equals("tv_deep_sleep_value")) current.values.put("sleep-deep", percent(text));
-            if (id.equals("tv_light_sleep_value")) current.values.put("sleep-light", percent(text));
-            if (id.equals("tv_rem_sleep_value")) current.values.put("sleep-rem", percent(text));
-            if (id.equals("tv_wake_sleep_value")) {
-                int n = minutes(text); if (n >= 0) current.values.put("sleep-awake", String.valueOf(n));
+            current.sourceValues.put(id, clean(text));
+            if (id.equals("tv_nap_sleep_time_value")) { current.nap = true; return; }
+            String key = id.equals("tv_deep_sleep_value") ? "sleep-deep" : id.equals("tv_light_sleep_value") ? "sleep-light"
+                : id.equals("tv_rem_sleep_value") ? "sleep-rem" : id.equals("tv_wake_sleep_value") ? "sleep-awake" : null;
+            if (key == null) return;
+            if (unavailable(text)) {
+                current.values.put(key, "-");
+                if (!key.equals("sleep-awake")) current.values.put(key + "-minutes", "-");
+                return;
+            }
+            int duration = minutes(text);
+            if (duration >= 0) current.values.put(key.equals("sleep-awake") ? key : key + "-minutes", String.valueOf(duration));
+            if (!key.equals("sleep-awake")) {
+                String pct = percent(text); if (pct != null) current.values.put(key, pct);
             }
         }
-        public void finishSleep() {
-            Session main = sessions.values().stream().filter(s -> !s.nap && s.duration >= 0 && s.values.get("sleep-deep") != null)
-                .max(Comparator.comparingInt(s -> s.duration)).orElse(null);
-            if (main != null) {
-                put("sleep-duration", String.valueOf(main.duration)); put("sleep-start", main.start);
-                main.values.forEach(this::put);
+        public List<String> missing() {
+            List<String> out = absent(DAILY_FIELDS, fields);
+            if (!sessionsRead || sessions.isEmpty()) out.add("sleep_sessions");
+            int i = 0;
+            for (Session session : sessions.values()) {
+                for (String field : session.missing()) out.add("sleep_sessions[" + i + "]." + field);
+                i++;
             }
+            return out;
         }
-        public List<String> missing() { List<String> out = new ArrayList<>(FIELDS); out.removeAll(fields.keySet()); return out; }
     }
-    private static final class Session {
-        final String start; final int duration; boolean nap;
-        final Map<String,String> values = new LinkedHashMap<>();
-        Session(String start, int duration) { this.start = start; this.duration = duration; }
+    public static final class Session {
+        public final String label, start, end;
+        public boolean nap;
+        public final Map<String,String> values = new LinkedHashMap<>();
+        public final Map<String,String> sourceValues = new LinkedHashMap<>();
+        Session(String label, String start, String end) { this.label = label; this.start = start; this.end = end; }
+        public List<String> missing() { return absent(nap ? Collections.singletonList("sleep-duration") : SESSION_FIELDS, values); }
     }
 }

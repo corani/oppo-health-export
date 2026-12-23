@@ -84,7 +84,11 @@ public final class CollectorService extends AccessibilityService {
         }throw new IOException("Could not find the "+screen+" card.");
     }
     private void resetToday(String screen)throws Exception{
-        Snapshot s=snapshot();Item date=s.byId(screen.equals("Steps")?"step_date":"tv_date");if(date==null)throw new IOException("Date control missing on "+screen);
+        Snapshot s=null;Item date=null;
+        for(int attempt=0;attempt<25;attempt++){
+            s=snapshot();date=s.byId(dateId(screen));if(date!=null)break;pause(200);
+        }
+        if(date==null)throw new IOException("Date control missing on "+screen);
         if(HealthData.matchesDay(date.text,LocalDate.now())){pause(1200);return;}
         click(date);pause(400);s=snapshot();Item today=s.byId("save");
         if(today==null||!today.text.equals("Today"))throw new IOException("OPPO's date picker changed; cannot safely select today.");
@@ -107,29 +111,36 @@ public final class CollectorService extends AccessibilityService {
         throw new IOException("Date did not change to "+date);
     }
     private void readScreen(String screen,HealthData.Day day)throws Exception{
-        int max=screen.equals("Sleep")?20:6;boolean attemptedScore=false;
+        int max=screen.equals("Sleep")?30:6;boolean attemptedScore=false,readDetails=false,reachedEnd=false;
         for(int page=0;page<max;page++){
             assertDate(screen,day.date);Snapshot s=snapshot();
             if(screen.equals("Steps")){
                 String steps=s.text("steps");
-                if(steps.matches("[0-9,]+\\s+steps"))day.put("steps-count",HealthData.number(steps));
+                if(steps.matches("[0-9,]+\\s+steps")||HealthData.unavailable(steps))day.observe("steps-count",steps,HealthData.number(steps));
                 for(int i=0;i<s.items.size()-1;i++){Item item=s.items.get(i);if(!item.id.equals("detail_item_main_msg"))continue;
                     String key=item.text.equals("Distance")?"steps-km":item.text.equals("Active calories")?"active-cals":item.text.equals("Climbed")?"climbed-floors":null;
-                    if(key!=null)day.put(key,HealthData.number(s.nextText(i,"detail_item_sub_msg")));
+                    if(key!=null){String value=s.nextText(i,"detail_item_sub_msg");day.observe(key,value,HealthData.number(value));}
                 }
                 if(day.fields.keySet().containsAll(Arrays.asList("steps-count","steps-km","active-cals","climbed-floors")))return;
             }else if(screen.equals("Heart rate")){
                 for(int i=0;i<s.items.size()-1;i++){Item item=s.items.get(i);if(!item.id.equals("tv_title"))continue;
                     String key=item.text.equals("Resting")?"resting-heartrate":item.text.equals("Walking average")?"walking-heartrate":item.text.equals("Sleep benchmark")?"sleep-heartrate":null;
-                    if(key!=null){String value=s.nextText(i,"tv_status");if(value.matches("\\d+\\s+bpm")&&Integer.parseInt(HealthData.number(value))>=20)day.put(key,HealthData.number(value));}
+                    if(key!=null){String value=s.nextText(i,"tv_status");if(HealthData.unavailable(value))day.put(key,"-");else if(value.matches("\\d+\\s+bpm")&&Integer.parseInt(HealthData.number(value))>=20)day.put(key,HealthData.number(value));}
                 }
                 if(day.fields.keySet().containsAll(Arrays.asList("resting-heartrate","walking-heartrate","sleep-heartrate")))return;
             }else if(screen.equals("SpO2")){
-                Matcher m=Pattern.compile("(\\d+)\\s*[-–]\\s*(\\d+)").matcher(s.text("tv_range_value"));
+                String range=s.text("tv_range_value");
+                if(HealthData.unavailable(range)){day.put("spo2-min","-");day.put("spo2-max","-");return;}
+                Matcher m=Pattern.compile("(\\d+)\\s*[-–]\\s*(\\d+)").matcher(range);
                 if(m.find()){day.put("spo2-min",m.group(1));day.put("spo2-max",m.group(2));return;}
             }else{
-                for(Item item:s.items){if(item.id.equals("tv_sleep_frg_time"))day.session(item.text);else day.sleepValue(item.id,item.text);}
-                day.put("wrist-temp",HealthData.number(s.text("tvWristValue")));day.finishSleep();
+                readSessions(s,day);
+                String temp=s.text("tvWristValue");day.observe("wrist-temp",temp,HealthData.number(temp));
+                Item details=s.byId("bt_frag_detail");
+                if(!readDetails&&details!=null){readSessionPanel(details,day);readDetails=true;s=snapshot();}
+                // Vital signs follows the inline session list. Recommendations below it
+                // can change indefinitely, so they must not determine collection progress.
+                if(!readDetails&&!day.sessions.isEmpty()&&s.byId("tvWristValue")!=null)day.sessionsRead=true;
                 if(!day.fields.containsKey("sleep-score")){
                     Item title=s.items.stream().filter(n->n.id.equals("tv_sleep_time_desc")&&n.text.equals("Sleep score")).findFirst().orElse(null);
                     Item ranking=s.byId("tv_sleep_ranking");
@@ -143,12 +154,58 @@ public final class CollectorService extends AccessibilityService {
                         }shot.recycle();
                     }
                 }
-                if(day.fields.keySet().containsAll(Arrays.asList("sleep-score","sleep-duration","sleep-deep","sleep-light","sleep-rem","sleep-start","sleep-awake","wrist-temp")))return;
+                if(day.sessionsRead&&day.fields.containsKey("sleep-score")&&day.fields.containsKey("wrist-temp")
+                    &&day.sessions.values().stream().allMatch(v->v.missing().isEmpty()))return;
             }
-            if(s.items.stream().anyMatch(n->n.text.equals("No data"))){break;}
-            String before=s.fingerprint();scroll(false,screen.equals("Sleep")?.16f:.28f);if(snapshot().fingerprint().equals(before))break;
+            String before=screen.equals("Sleep")?s.sleepFingerprint():s.fingerprint();scroll(false,screen.equals("Sleep")?.16f:.28f);
+            Snapshot after=snapshot();
+            if((screen.equals("Sleep")?after.sleepFingerprint():after.fingerprint()).equals(before)){reachedEnd=true;break;}
         }
+        if(screen.equals("Sleep")&&reachedEnd&&!readDetails)day.sessionsRead=true;
         if(screen.equals("Sleep")&&!day.fields.containsKey("sleep-score"))day.errors.add(attemptedScore?"Sleep score could not be recognized confidently.":"Sleep score card not found.");
+    }
+    private void readSessionPanel(Item details,HealthData.Day day)throws Exception{
+        assertDate("Sleep",day.date);click(details);pause(600);
+        boolean end=false;
+        try{
+            for(int page=0;page<30;page++){
+                Snapshot s=snapshot();
+                if(s.byId("cancel")==null||!s.text("cancel").equals("Close"))throw new IOException("Sleep stages panel did not open.");
+                readSessions(s,day);
+                String before=s.sleepFingerprint();scroll(false,.16f);
+                if(snapshot().sleepFingerprint().equals(before)){end=true;break;}
+            }
+            day.sessionsRead=end;
+            if(!end)day.errors.add("Sleep stages panel did not reach its end.");
+        }finally{
+            click(snapshot().byId("cancel"));pause(400);assertDate("Sleep",day.date);
+        }
+    }
+    private void readSessions(Snapshot s,HealthData.Day day){
+        for(Item item:s.items){
+            if(Arrays.asList("tv_sleep_time","tv_sleep_start_date","tv_sleep_end_date","tv_sleep_start_time","tv_sleep_end_time").contains(item.id))day.sleepOverview.put(item.id,item.text);
+            if(item.id.equals("tv_sleep_frg_time")){day.session(item.text);continue;}
+            if(!Arrays.asList("tv_nap_sleep_time_value","tv_deep_sleep_value","tv_light_sleep_value","tv_rem_sleep_value","tv_wake_sleep_value").contains(item.id))continue;
+            // A partially visible card may have an off-screen header. Resolve that header
+            // within the same card, never carry the last session across overlapping pages.
+            AccessibilityNodeInfo parent=item.node.getParent();String label="";
+            for(int level=0;parent!=null&&level<4&&label.isEmpty();level++,parent=parent.getParent()){
+                for(int i=0;i<parent.getChildCount();i++){
+                    AccessibilityNodeInfo child=parent.getChild(i);
+                    if(child!=null&&(PREFIX+"rv_sleep_frg").equals(child.getViewIdResourceName())){
+                        label=nodeText(child,"tv_sleep_frg_time");break;
+                    }
+                }
+            }
+            if(!label.isEmpty()){day.session(label);day.sleepValue(item.id,item.text);}
+            else day.sleepOverview.put(item.id,item.text);
+        }
+    }
+    private String nodeText(AccessibilityNodeInfo node,String id){
+        if(node==null)return "";
+        if((PREFIX+id).equals(node.getViewIdResourceName()))return HealthData.clean(node.getText()==null?"":node.getText().toString());
+        for(int i=0;i<node.getChildCount();i++){String text=nodeText(node.getChild(i),id);if(!text.isEmpty())return text;}
+        return "";
     }
     private int sHeight(){return getResources().getDisplayMetrics().heightPixels;}
     private void scrollTop()throws Exception{
@@ -194,6 +251,12 @@ public final class CollectorService extends AccessibilityService {
         Item byId(String id){return items.stream().filter(n->n.id.equals(id)).findFirst().orElse(null);}
         String text(String id){Item n=byId(id);return n==null?"":n.text;}
         String nextText(int after,String id){for(int i=after+1;i<Math.min(items.size(),after+7);i++)if(items.get(i).id.equals(id))return items.get(i).text;return "";}
+        String sleepFingerprint(){
+            StringBuilder text=new StringBuilder();
+            for(Item n:items)if(!n.text.isEmpty()&&(n.id.startsWith("tv")||n.id.equals("bt_frag_detail")))
+                text.append(n.id).append(n.text).append(n.bounds.top);
+            return text.toString();
+        }
         String fingerprint(){StringBuilder s=new StringBuilder();for(Item n:items)if(!n.text.isEmpty())s.append(n.id).append(n.text).append(n.bounds.top);return s.toString();}
     }
 }
