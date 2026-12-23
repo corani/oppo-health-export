@@ -37,7 +37,7 @@ public final class MainActivity extends Activity {
         content.addView(button("Previous Monday - Sunday",v->{ LocalDate[] w=HealthData.previousWeek(LocalDate.now()); start=w[0]; end=w[1]; dateLabels(); }));
         permission=label("",14); content.addView(permission);
         content.addView(button("Enable accessibility access",v->{ Intent i=new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS); startActivity(i); }));
-        content.addView(label("Keep the phone unlocked while collecting. OPPO Health will open and navigate the selected dates. Naps are ignored. Data stays on this phone.",14));
+        content.addView(label("Keep the phone unlocked while collecting. OPPO Health will open and navigate the selected dates. All sleep sessions, including naps, are kept. Data stays on this phone.",14));
         LinearLayout actions=new LinearLayout(this); content.addView(actions);
         collect=button("Collect",v->begin()); collect.setBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.rgb(133,224,205))); collect.setTextColor(Color.rgb(15,28,28));
         stop=button("Stop",v->CollectorService.cancel()); actions.addView(collect,new LinearLayout.LayoutParams(0,dp(56),1)); actions.addView(stop,new LinearLayout.LayoutParams(0,dp(56),1));
@@ -46,7 +46,7 @@ public final class MainActivity extends Activity {
         outputActions.addView(button("Markdown",v->{format="result.md";lastResult="";update();}),new LinearLayout.LayoutParams(0,dp(52),1));
         outputActions.addView(button("JSON",v->{format="result.json";lastResult="";update();}),new LinearLayout.LayoutParams(0,dp(52),1));
         outputActions.addView(button("Copy",v->{ ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Health stats",result.getText())); Toast.makeText(this,"Copied",Toast.LENGTH_SHORT).show(); }),new LinearLayout.LayoutParams(0,dp(52),1));
-        result=new EditText(this); result.setTypeface(Typeface.MONOSPACE); result.setTextSize(12); result.setGravity(Gravity.TOP); result.setTextIsSelectable(true); result.setShowSoftInputOnFocus(false); result.setMinLines(10); result.setHint("Collected stats appear here."); content.addView(result,new LinearLayout.LayoutParams(-1,dp(340)));
+        result=new EditText(this); result.setTypeface(Typeface.MONOSPACE); result.setTextSize(12); result.setGravity(Gravity.TOP); result.setTextIsSelectable(true); result.setShowSoftInputOnFocus(false); result.setMinLines(10); result.setHint("Collected stats appear here."); content.addView(result,new LinearLayout.LayoutParams(-1,-2));
         content.addView(label("All three heart rates come from Heart rate. Wrist temperature comes from Sleep / Vital signs. Missing data is reported explicitly.",12));
         setContentView(scroll); Jobs.recover(this);
     }
